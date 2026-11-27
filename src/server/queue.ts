@@ -1,6 +1,7 @@
 import '@tanstack/react-start/server-only'
-import { Queue, Worker } from 'bullmq'
-import Redis from 'ioredis'
+import { createRequire } from 'node:module'
+import type { Queue, Worker } from 'bullmq'
+import type Redis from 'ioredis'
 import type { LoomiDb } from '@/db'
 import { getEnv } from '@/lib/env'
 import { processEscrowRelease } from '@/server/escrow-processor'
@@ -147,20 +148,31 @@ function getBullMqRuntime(): BullMqRuntime | null {
     void closeEscrowQueue()
   }
 
-  const queueConnection = new Redis(env.REDIS_URL, {
+  const req = createRequire(import.meta.url)
+  const ioRedisMod = req('ioredis') as
+    | { default?: new (...args: unknown[]) => Redis }
+    | (new (...args: unknown[]) => Redis)
+  const IoRedisCtor =
+    typeof ioRedisMod === 'function' ? ioRedisMod : ioRedisMod.default!
+  const bullmqMod = req('bullmq') as {
+    Queue: new (...args: unknown[]) => Queue<EscrowJobPayload>
+    Worker: new (...args: unknown[]) => Worker<EscrowJobPayload>
+  }
+
+  const queueConnection = new IoRedisCtor(env.REDIS_URL, {
     maxRetriesPerRequest: null,
   })
-  const workerConnection = new Redis(env.REDIS_URL, {
+  const workerConnection = new IoRedisCtor(env.REDIS_URL, {
     maxRetriesPerRequest: null,
   })
 
-  const queue = new Queue<EscrowJobPayload>(ESCROW_QUEUE_NAME, {
+  const queue = new bullmqMod.Queue(ESCROW_QUEUE_NAME, {
     connection: queueConnection,
   })
 
-  const worker = new Worker<EscrowJobPayload>(
+  const worker = new bullmqMod.Worker(
     ESCROW_QUEUE_NAME,
-    async (job) => {
+    async (job: { data: EscrowJobPayload }) => {
       await processEscrowRelease(job.data.orderId)
     },
     {

@@ -12,7 +12,7 @@ export default defineConfig({
     tanstackStart(),
     nitro({
       rolldownConfig: {
-        external: ['@electric-sql/pglite', 'pg', 'ioredis', 'bullmq'],
+        external: ['@electric-sql/pglite', 'bullmq', 'ioredis', 'pg-native'],
       },
     }),
     viteReact(),

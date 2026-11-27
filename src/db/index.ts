@@ -1,9 +1,9 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
-import { PGlite } from '@electric-sql/pglite'
+import type { PGlite } from '@electric-sql/pglite'
 import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres'
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core'
-import { drizzle as drizzlePglite } from 'drizzle-orm/pglite'
 import pg from 'pg'
 import { getEnv, isTestEnv } from '@/lib/env'
 import { loadLocalEnvFiles } from './load-env'
@@ -20,7 +20,32 @@ interface DbSingleton {
 
 let singleton: DbSingleton | null = null
 
+function loadPgliteModules(): {
+  PGlite: new (dataDir?: string) => PGlite
+  drizzlePglite: (
+    client: PGlite,
+    config: { schema: typeof schema },
+  ) => unknown
+} {
+  const req = createRequire(import.meta.url)
+  // Dynamic specifier string keeps Rollup/Rolldown from hoisting @electric-sql/pglite
+  // into the serverless production bundle where Neon Postgres is used.
+  const pglitePkg = '@electric-sql/pglite'
+  const drizzlePglitePkg = 'drizzle-orm/pglite'
+  const pgliteMod = req(pglitePkg) as {
+    PGlite: new (dataDir?: string) => PGlite
+  }
+  const drizzleMod = req(drizzlePglitePkg) as {
+    drizzle: (client: PGlite, config: { schema: typeof schema }) => unknown
+  }
+  return {
+    PGlite: pgliteMod.PGlite,
+    drizzlePglite: drizzleMod.drizzle,
+  }
+}
+
 export function createDbFromPglite(client: PGlite): LoomiDb {
+  const { drizzlePglite } = loadPgliteModules()
   return drizzlePglite(client, { schema }) as unknown as LoomiDb
 }
 
@@ -29,7 +54,8 @@ export async function createTestDb(): Promise<{
   client: PGlite
   close: () => Promise<void>
 }> {
-  const client = new PGlite()
+  const { PGlite: PGliteCtor } = loadPgliteModules()
+  const client = new PGliteCtor()
   await client.waitReady
   const instance = createDbFromPglite(client)
   return {
@@ -46,10 +72,10 @@ function initSingleton(): DbSingleton {
   const env = getEnv()
 
   if (env.providers.db === 'postgres' && env.DATABASE_URL) {
-    // Long-running Nitro/Node server: use node-postgres Pool against Neon's pooled DATABASE_URL.
+    // Use node-postgres Pool against Neon's pooled DATABASE_URL.
     const pool = new pg.Pool({
       connectionString: env.DATABASE_URL,
-      max: 10,
+      max: process.env.VERCEL ? 3 : 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 15_000,
     })
@@ -64,15 +90,18 @@ function initSingleton(): DbSingleton {
   }
 
   const useMemory =
-    isTestEnv() || env.DATABASE_URL === 'pglite://memory'
+    isTestEnv() ||
+    env.DATABASE_URL === 'pglite://memory' ||
+    Boolean(process.env.VERCEL)
 
+  const { PGlite: PGliteCtor } = loadPgliteModules()
   let pglite: PGlite
   if (useMemory) {
-    pglite = new PGlite()
+    pglite = new PGliteCtor()
   } else {
     const dataDir = path.resolve(process.cwd(), '.data', 'pglite')
     fs.mkdirSync(dataDir, { recursive: true })
-    pglite = new PGlite(dataDir)
+    pglite = new PGliteCtor(dataDir)
   }
 
   const instance = createDbFromPglite(pglite)

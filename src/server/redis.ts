@@ -1,7 +1,8 @@
 import '@tanstack/react-start/server-only'
 import { timingSafeEqual } from 'node:crypto'
+import { createRequire } from 'node:module'
 import type { Redis as UpstashRedis } from '@upstash/redis'
-import Redis from 'ioredis'
+import type Redis from 'ioredis'
 import { getEnv } from '@/lib/env'
 import { getUpstashRedis } from '@/lib/redis'
 
@@ -718,7 +719,10 @@ export function getRedisClient(): Redis | null {
     if (redisClientSingleton) {
       redisClientSingleton.disconnect()
     }
-    redisClientSingleton = new Redis(env.REDIS_URL, {
+    const req = createRequire(import.meta.url)
+    const mod = req('ioredis') as { default?: new (...args: unknown[]) => Redis } | (new (...args: unknown[]) => Redis)
+    const IoRedisCtor = typeof mod === 'function' ? mod : mod.default!
+    redisClientSingleton = new IoRedisCtor(env.REDIS_URL, {
       maxRetriesPerRequest: null,
     })
     redisClientUrl = env.REDIS_URL

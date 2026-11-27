@@ -3,7 +3,7 @@ import { getRequest } from '@tanstack/react-start/server'
 import { db } from '@/db'
 import { loadLocalEnvFiles } from '@/db/load-env'
 import { getEnv } from '@/lib/env'
-import { getCreatorSession } from '@/server/auth'
+import { getCreatorSession, parseSessionFromRequest } from '@/server/auth'
 import { ensureSeededRuntimeDb } from '@/server/lookbook.server'
 
 export interface AuthSessionStatus {
@@ -15,9 +15,21 @@ export interface AuthSessionStatus {
 export const getAuthSessionStatusFn = createServerFn({ method: 'GET' }).handler(
   async (): Promise<AuthSessionStatus> => {
     loadLocalEnvFiles()
-    await ensureSeededRuntimeDb()
     const env = getEnv()
     const request = getRequest()
+
+    // Fast path: if there is no valid signed session cookie, skip DB work completely
+    // so `/` and `/auth` render immediately without requiring a database roundtrip.
+    const parsedSession = request ? parseSessionFromRequest(request) : null
+    if (!parsedSession) {
+      return {
+        authenticated: false,
+        isHandleClaimed: false,
+        googleOAuthEnabled: env.providers.googleOAuth,
+      }
+    }
+
+    await ensureSeededRuntimeDb()
     const session = request ? await getCreatorSession(request, db) : null
     return {
       authenticated: Boolean(session),
