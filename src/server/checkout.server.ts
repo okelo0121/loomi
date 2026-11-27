@@ -29,11 +29,13 @@ import {
   initiateStkPush,
   STK_PUSH_MESSAGE,
 } from '@/server/providers/intasend'
+import { finalizePaidOrder } from '@/server/finalize-order.server'
 import {
   initiatePaystackCardTransaction,
   initiatePaystackMpesaCharge,
   PAYSTACK_CARD_MESSAGE,
   PAYSTACK_STK_MESSAGE,
+  PaystackApiError,
   toPaystackKesSubunits,
 } from '@/server/providers/paystack'
 import { getLockStore, type LockStore } from '@/server/redis'
@@ -496,15 +498,64 @@ export async function executeCheckout(
           })
           invoiceId = stk.reference
           message = stk.message || PAYSTACK_STK_MESSAGE
+          if (stk.status.toLowerCase() === 'success') {
+            await database
+              .update(orders)
+              .set({ intasend_invoice_id: invoiceId })
+              .where(eq(orders.id, inserted.id))
+            const finalized = await finalizePaidOrder(inserted.id, {
+              database,
+              lockStore,
+              invoiceId,
+              targetStatus: 'SETTLED_INSTANT',
+            })
+            const settledResponse: Omit<
+              CheckoutResponsePayload,
+              'idempotentReplay'
+            > = {
+              ok: true,
+              orderRef,
+              trackingToken,
+              status: finalized.order.status,
+              rail: input.rail,
+              itemTotal,
+              deliveryFee,
+              grandTotal,
+              currency,
+              payeeName,
+              provider,
+              canSimulate: isPaymentSimulatorEnabled(env),
+              message: 'Payment confirmed & settled directly via Paystack',
+            }
+            await lockStore.setIdempotency<CachedCheckoutRecord>(
+              'checkout',
+              input.idempotencyKey,
+              { fingerprint, response: settledResponse },
+              env.CHECKOUT_IDEMPOTENCY_TTL_SEC,
+              nowMs,
+            )
+            return {
+              status: 201,
+              payload: {
+                ...settledResponse,
+                idempotentReplay: false,
+              },
+            }
+          }
         } else {
           const callbackUrl = `${env.PUBLIC_BASE_URL.replace(/\/+$/, '')}/t/${trackingToken}?reference=${encodeURIComponent(orderRef)}`
           const amountSubunits =
             currency === 'KES'
               ? toPaystackKesSubunits(grandTotal)
               : grandTotal
+          const fallbackAmountKesSubunits = toPaystackKesSubunits(
+            product.price_kes +
+              getDeliveryFee(input.deliveryMethod, 'mpesa_kes'),
+          )
           const card = await initiatePaystackCardTransaction({
             amountSubunits,
             currency,
+            fallbackAmountKesSubunits,
             phone: normalizedPhone,
             email: input.buyerEmail || null,
             orderRef,
@@ -592,6 +643,9 @@ export async function executeCheckout(
             ),
           )
           .catch(() => {})
+      }
+      if (err instanceof PaystackApiError && err.status >= 400 && err.status < 500) {
+        throw new CheckoutHttpError(400, err.message, err.code)
       }
       throw err
     }

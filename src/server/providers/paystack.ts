@@ -146,9 +146,30 @@ async function parseJsonSafe(response: Response): Promise<unknown> {
   }
 }
 
+export class PaystackApiError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, message: string, code = 'PAYSTACK_ERROR') {
+    super(message)
+    this.name = 'PaystackApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
 function extractPaystackMessage(parsed: unknown, fallback: string): string {
   if (typeof parsed === 'object' && parsed !== null) {
     const rec = parsed as Record<string, unknown>
+    if (typeof rec.data === 'object' && rec.data !== null) {
+      const dataRec = rec.data as Record<string, unknown>
+      if (
+        typeof dataRec.message === 'string' &&
+        dataRec.message.trim().length > 0
+      ) {
+        return dataRec.message.trim()
+      }
+    }
     if (typeof rec.message === 'string' && rec.message.trim().length > 0) {
       return rec.message.trim()
     }
@@ -157,6 +178,16 @@ function extractPaystackMessage(parsed: unknown, fallback: string): string {
     return parsed.trim()
   }
   return fallback
+}
+
+function extractPaystackCode(parsed: unknown): string {
+  if (typeof parsed === 'object' && parsed !== null) {
+    const rec = parsed as Record<string, unknown>
+    if (typeof rec.code === 'string' && rec.code.trim().length > 0) {
+      return rec.code.trim()
+    }
+  }
+  return 'PAYSTACK_ERROR'
 }
 
 export interface CreatePaystackSubaccountInput {
@@ -329,8 +360,10 @@ export async function initiatePaystackMpesaCharge(
         : null
 
     if (!response.ok || record?.status === false) {
-      throw new Error(
-        `Paystack M-Pesa STK Push failed (${response.status}): ${extractPaystackMessage(parsed, 'Unable to initiate M-Pesa charge')}`,
+      throw new PaystackApiError(
+        response.status,
+        extractPaystackMessage(parsed, 'Unable to initiate M-Pesa charge'),
+        extractPaystackCode(parsed),
       )
     }
 
@@ -371,6 +404,7 @@ export async function initiatePaystackMpesaCharge(
 export interface InitiatePaystackCardTransactionInput {
   amountSubunits: number
   currency: Currency
+  fallbackAmountKesSubunits?: number
   phone: string
   email?: string | null
   orderRef: string
@@ -398,38 +432,64 @@ export async function initiatePaystackCardTransaction(
   const subaccount = input.subaccountCode?.trim() || null
 
   if (env.providers.paystack && env.PAYSTACK_SECRET_KEY) {
-    const response = await fetch(
-      `${PAYSTACK_API_BASE}/transaction/initialize`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          email: receiptEmail,
-          amount: Math.round(input.amountSubunits),
-          currency: input.currency,
-          reference: input.orderRef,
-          callback_url: input.callbackUrl,
-          channels:
-            input.currency === 'KES' ? ['card', 'mobile_money'] : ['card'],
-          ...(subaccount
-            ? {
-                subaccount,
-                bearer: 'subaccount',
-              }
-            : {}),
-          metadata: {
-            orderRef: input.orderRef,
-            trackingToken: input.trackingToken,
-            productId: input.productId,
+    const callInitialize = async (
+      currencyToCharge: Currency,
+      subunitsToCharge: number,
+    ) => {
+      const response = await fetch(
+        `${PAYSTACK_API_BASE}/transaction/initialize`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}`,
+            'Content-Type': 'application/json',
           },
-        }),
-      },
+          body: JSON.stringify({
+            email: receiptEmail,
+            amount: Math.round(subunitsToCharge),
+            currency: currencyToCharge,
+            reference: input.orderRef,
+            callback_url: input.callbackUrl,
+            channels:
+              currencyToCharge === 'KES' ? ['card', 'mobile_money'] : ['card'],
+            ...(subaccount
+              ? {
+                  subaccount,
+                  bearer: 'subaccount',
+                }
+              : {}),
+            metadata: {
+              orderRef: input.orderRef,
+              trackingToken: input.trackingToken,
+              productId: input.productId,
+            },
+          }),
+        },
+      )
+      const parsed = await parseJsonSafe(response)
+      return { response, parsed }
+    }
+
+    let { response, parsed } = await callInitialize(
+      input.currency,
+      input.amountSubunits,
     )
 
-    const parsed = await parseJsonSafe(response)
+    // If merchant's Paystack account only supports KES (USD not enabled), retry card checkout in KES
+    if (
+      (!response.ok ||
+        (typeof parsed === 'object' &&
+          parsed !== null &&
+          (parsed as Record<string, unknown>).status === false)) &&
+      input.currency === 'USD' &&
+      input.fallbackAmountKesSubunits &&
+      extractPaystackCode(parsed) === 'unsupported_currency'
+    ) {
+      const retry = await callInitialize('KES', input.fallbackAmountKesSubunits)
+      response = retry.response
+      parsed = retry.parsed
+    }
+
     const record =
       typeof parsed === 'object' && parsed !== null
         ? (parsed as Record<string, unknown>)
@@ -440,8 +500,10 @@ export async function initiatePaystackCardTransaction(
         : null
 
     if (!response.ok || record?.status === false) {
-      throw new Error(
-        `Paystack transaction initialize failed (${response.status}): ${extractPaystackMessage(parsed, 'Unable to initialize Paystack checkout')}`,
+      throw new PaystackApiError(
+        response.status,
+        extractPaystackMessage(parsed, 'Unable to initialize Paystack checkout'),
+        extractPaystackCode(parsed),
       )
     }
 
